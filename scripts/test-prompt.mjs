@@ -1,0 +1,11 @@
+import { _internal as I } from '../index.mjs';
+const p1 = I.messagesToPrompt([{ role: 'system', content: '你是助手' }, { role: 'user', content: '你好' }]);
+console.log('1 基础:', JSON.stringify(p1));
+const p2 = I.messagesToPrompt([{ role: 'system', content: 'sys' }, { role: 'user', content: '问题1' }, { role: 'assistant', content: '答案1' }, { role: 'user', content: '问题2' }]);
+console.log('2 多轮:', JSON.stringify(p2));
+const p3 = I.messagesToPrompt([{ role: 'user', content: '看看 /var/log' }], [{ type: 'function', function: { name: 'list_dir', description: '列目录', parameters: { type: 'object', properties: { dir: { type: 'string' } } } } }]);
+console.log('3 带工具:', JSON.stringify(p3));
+const p4 = I.messagesToPrompt([{ role: 'user', content: [{ type: 'text', text: 'hello' }] }]);
+console.log('4 数组content:', JSON.stringify(p4));
+const p5 = I.messagesToPrompt([{ role: 'user', content: '读文件' }, { role: 'assistant', content: '{"tool_calls":[{"name":"read_file","arguments":{"path":"/a"}}]}' }, { role: 'tool', content: '文件内容...' }, { role: 'user', content: '总结一下' }]);
+console.log('5 工具结果:', JSON.stringify(p5));
