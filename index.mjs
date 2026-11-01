@@ -572,6 +572,11 @@ function buildIncrementalPrompt(messages, sentCount, tools) {
   const lines = [];
   // 中途冒出来的 system 极罕见（比如换了提示词），当补充说明带上
   if (sys.length) lines.push(`【补充说明】\n${sys.join("\n\n")}`);
+  // ⚠️ 别试图「优化」成只发 user 消息（跳过 assistant 回放）—— 试过，回归挂。
+  // 联网实测：去掉 assistant 回放后，第 2~5 轮连续回「抱歉，我目前无法处理这个请求」，
+  // 第 6 轮起才恢复。原因未完全定论，推测是「只剩一条带『用户：』前缀的短消息」时，
+  // 模型把它当成转述/可疑内容。重发 assistant 虽然会在服务端历史里留一点冗余，
+  // 但它让增量读起来像一段连贯对话，稳得多。
   for (const m of convo) lines.push(renderLine(m));
   if (!lines.length) return null;
 
