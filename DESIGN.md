@@ -447,8 +447,9 @@ POST https://web.tabbit.ai/api/v0/cos/presigned-download-url
 
 **⚠️ 模型差异（重要）**：
 - **`Default` 能读文件** ✅
+- **`DeepSeek-V4.1-Flash` 能读** ✅（v0.9.2 实测：M4 附件链路下 2/2 记得埋的代号，且自己点明「这段内容来自附件文档」）
 - **`Gemini-4-Argon` 读不到**（回复「无法满足该请求」）❌
-- 其余模型未逐一测，已知只有 `Default` 稳定
+- 其余模型未逐一测
 
 > 所以两类能力目前的归属不一样：**读文件（长上下文）只有 `Default` 行** —— `Gemini-4-Argon` 在真实 UI 里上传同样的 md，回复「无法满足该请求」；**工具调用现在两个都行**（§11.9 L6 措辞实测：Default 3/3、Argon 5/5）。
 >
