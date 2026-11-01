@@ -21,7 +21,7 @@ flowchart TB
         Cfg["config：注册 provider<br/>npm = @ai-sdk/openai-compatible"]
         Fetch["loader.fetch：拦截请求<br/>OpenAI 协议 → Tabbit 协议"]
         Sess["SessionStore 会话池<br/>指纹(前 32 位 hex) → roomId<br/>20 房间 / TTL 30 分钟 / LRU"]
-        Prep["prepare(attempt) 分流<br/>首轮全量 / 后续轮增量 / 降级重建"]
+        Prep["prepare(attempt) 分流<br/>首轮全量 / 后续轮增量 / 超限走附件 / 降级重建"]
         Up["uploadDocument + buildReference<br/>附件绕过 21.5K 上限"]
         Retry["runWithRetry：最多 3 次"]
         Trans["StreamTranslator<br/>私有 SSE → OpenAI chunk"]
@@ -103,9 +103,14 @@ sequenceDiagram
 | 分支 | 触发条件 | 行为 |
 |---|---|---|
 | 首轮 | 指纹未命中 | 上传完整上下文 + 新建房间 + 发引用文件的消息 |
-| 后续轮 | 指纹命中且 `messages.length >= sentCount` | 复用房间，只发新增消息 |
-| 降级重建 | 增量对不上 / 首轮失败重试 | 删缓存 → 按首轮走；`file_id` 本次请求内复用不重复上传 |
+| 后续轮 | 指纹命中、有新增、且增量 ≤ 21.5K | 复用房间，只发新增消息 |
+| **超限走附件（v0.9.5）** | 指纹命中、有新增、但增量 **> 21.5K** | 打包成 `delta-N.md` 上传，`references` 带上，**房间不换** |
+| 降级重建 | 历史变短 / 没新消息 / 首轮失败重试 | 删缓存 → 按首轮走；`file_id` 本次请求内复用不重复上传 |
 
 ## 已知限制
 
-见 `README.md` 的「它不能做什么」一节，以及 `AGENTS.md` 的硬约束段。当前最要紧的一条：**`Gemini-4-Argon` 读不到上传文件**，所以「工具调用」和「长上下文」目前不可兼得（`DESIGN.md` 风险表 #9）。
+见 `README.md` 的「它不能做什么」一节，以及 `AGENTS.md` 的硬约束段。当前最要紧的三条：
+
+1. **附件只增不减** —— 每轮超限都新增一个 `delta-N.md`，服务端有没有数量/大小上限、会不会拖慢，未测。
+2. **长时挂机 / 并发未测** —— 目前只跑过多轮串行。
+3. **room TTL 是本地假设** —— `SESSION_TTL_MS = 30 分钟`，Tabbit 侧真实回收策略未实测。

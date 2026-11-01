@@ -74,7 +74,14 @@ ok("工具循环：说明调了什么工具", incTool !== null && incTool.includ
 ok("工具循环：带上工具结果", incTool !== null && incTool.includes("a.log b.log"), incTool);
 
 const huge = [{ role: "user", content: "x".repeat(25_000) }];
-ok("增量超 21.5K 返回 null（交给调用方降级）", I.buildIncrementalPrompt(huge, 0, []) === null);
+// v0.9.5 起：超限**不再返回 null**（null 只留给「历史变短 / 没新消息」这种真没法增量的情况），
+// 而是把完整文本交回去，由 prepare() 判定走「附件通道」—— 房间因此不用重建。
+const hugeInc = I.buildIncrementalPrompt(huge, 0, []);
+ok(
+  "增量超 21.5K 仍返回完整文本（改走附件通道）",
+  typeof hugeInc === "string" && hugeInc.length > I.MAX_PROMPT_CHARS,
+  `len=${hugeInc?.length}`,
+);
 
 // 增量也要带工具定义，否则后续轮模型会忘了格式
 const incWithTools = I.buildIncrementalPrompt(later, 2, [
@@ -321,6 +328,41 @@ try {
     "端到端：重传的附件含最新一轮的问题",
     uploadedMds.at(-1)?.includes("再说一遍代号") === true,
     JSON.stringify(uploadedMds.at(-1)?.slice(0, 120)),
+  );
+
+  // ── 独立场景：增量超 21.5K → 走附件通道，房间不换 ──
+  // 这是 v0.9.5 的新行为：超限不再「降级重建」，而是把增量打包成 delta-N.md 从附件通道发。
+  // 判据：只建 1 个房间、上传 2 个附件（上下文 + 增量）、两轮同房间、第二轮正文以 @delta- 开头。
+  I.sessionStore.clear();
+  const baseCre = e2e.filter((c) => c.url.endsWith("/panel/session")).length;
+  const baseUp = e2e.filter((c) => c.url.includes("presigned-upload-url")).length;
+  const baseRun = seenRuns.length;
+
+  const big1 = [sys, { role: "user", content: "记住：这是大文件对话" }];
+  await call(big1);
+  const big2 = [
+    ...big1,
+    { role: "assistant", content: "好" },
+    { role: "user", content: "x".repeat(25_000) },
+  ];
+  await call(big2);
+
+  const bigCre = e2e.filter((c) => c.url.endsWith("/panel/session")).length - baseCre;
+  const bigUp = e2e.filter((c) => c.url.includes("presigned-upload-url")).length - baseUp;
+  const bigRuns = seenRuns.slice(baseRun);
+
+  ok("超限增量：只建 1 个房间（没重建）", bigCre === 1, `creates=${bigCre}`);
+  ok("超限增量：上传了 2 个附件（上下文 + 增量）", bigUp === 2, `uploads=${bigUp}`);
+  ok(
+    "超限增量：两轮进的是同一个房间",
+    bigRuns.length === 2 && bigRuns[0].room === bigRuns[1].room,
+    JSON.stringify(bigRuns.map((x) => x.room)),
+  );
+  ok("超限增量：第二轮正文是 @delta 引导语", bigRuns[1]?.content?.startsWith("@delta-"), bigRuns[1]?.content);
+  ok(
+    "超限增量：增量附件里是那段超长内容",
+    uploadedMds.at(-1)?.includes("xxxx") === true,
+    `len=${uploadedMds.at(-1)?.length}`,
   );
 } catch (e) {
   e2eErr = e;

@@ -605,8 +605,10 @@ function buildIncrementalPrompt(messages, sentCount, tools) {
   const toolPrompt = buildToolPrompt(tools);
   const body = lines.join("\n\n");
   const out = toolPrompt ? `${toolPrompt}\n\n${body}` : body;
-  // 增量自己超 21.5K 时没有历史可砍，交给调用方降级（重新打包成文件）
-  return out.length > MAX_PROMPT_CHARS ? null : out;
+  // 增量超 21.5K 时**不再当作失败**：调用方会把它打包成附件、从「附件通道」发出去，
+  // 房间因此能保住（实测：同一房间追加新附件，模型读得到 —— 2026-11-02 用 Default 验过）。
+  // null 只保留给「历史变短 / 没新消息」这类真的无法增量的情况。
+  return out;
 }
 
 /**
@@ -999,6 +1001,15 @@ export async function TabbitAuthPlugin() {
               return uploadedFile;
             };
 
+            // 增量附件缓存：同一次请求的重试之间复用，避免重复占云盘。
+            // 与 uploadedFile 一样只在本请求内有效 —— 跨请求的旧增量附件绝不能拿来用。
+            let deltaFile = null;
+            const ensureDeltaFile = async (content) => {
+              if (deltaFile) return deltaFile;
+              deltaFile = await tb.uploadDocument(content, `delta-${messages.length}`);
+              return deltaFile;
+            };
+
             /**
              * 决定第 attempt 次尝试发什么。
              * - 第一次且指纹命中 → 复用房间只发增量
@@ -1013,6 +1024,21 @@ export async function TabbitAuthPlugin() {
               if (attempt === 1 && cached) {
                 const inc = buildIncrementalPrompt(messages, cached.sentCount, tools);
                 if (inc) {
+                  // 增量超 21.5K（工具结果动辄几十 KB）：单条消息发不出去，
+                  // 但房间不用重建 —— 打包成附件走「附件通道」，正文只留一句引导语。
+                  // 实测（2026-11-02，Default）：同一房间追加新附件，模型读得到。
+                  if (inc.length > MAX_PROMPT_CHARS) {
+                    const delta = await ensureDeltaFile(inc);
+                    console.error(
+                      `[tabbit] 复用房间 ${cached.roomId}，增量过大（${inc.length} 字符）改走附件 ${delta.fileId}（${delta.size} 字节）`,
+                    );
+                    return {
+                      prompt: `@${delta.originalName} 附件里是本次新增的对话内容（可能包含工具结果、用户消息等）。请阅读后继续完成用户的任务；如果还需要调用工具，直接按格式输出 JSON。`,
+                      roomId: cached.roomId,
+                      parentMessageId: cached.lastMessageId ?? null,
+                      references: [buildReference(delta)],
+                    };
+                  }
                   console.error(
                     `[tabbit] 复用房间 ${cached.roomId}，本次增量 ${messages.length - cached.sentCount} 条`,
                   );
