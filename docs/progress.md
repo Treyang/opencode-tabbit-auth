@@ -1,6 +1,6 @@
 # 进度交接单
 
-> 最后更新：v0.9.2（一次失败的优化已回退）。开工先读：`AGENTS.md` → `DESIGN.md` → 本文件。
+> 最后更新：v0.9.3（推翻「Argon 读不到附件」的旧结论）。开工先读：`AGENTS.md` → `DESIGN.md` → 本文件。
 
 ## 三行速览
 
@@ -18,7 +18,7 @@
 | 工具调用（Plan B） | 6 模型实测，`TOOL_CAPABLE_MODELS = {Claude-Sonnet-5.5, Gemini-4-Argon}` |
 | 破甲提示词 | 六档措辞实测，L6（纯业务措辞 + few-shot）→ `Default` 3/3、`Argon` 5/5 ✅ |
 | 上下文上限 | 单条硬顶 **21,500 字符**，三模型一致；文件内容**不占**这个额度 |
-| 附件读取（M4 链路） | `Default` ✅ / `DeepSeek-V4.1-Flash` ✅ / `Gemini-4-Argon` ❌ |
+| 附件读取（M4 链路） | `Default` ✅ / `DeepSeek-V4.1-Flash` ✅ / `Gemini-4-Argon` ✅（宽松提示词下；旧「读不到」结论已被推翻，实为拒答） |
 | **M4 固定 room + 附件（v0.9）** | `SessionStore` 会话池 + `uploadDocument()` 附件上传 + 三种分支分流（首轮/增量/降级）全部写进代码 |
 | **M4 离线单测（v0.9）** | `scripts/test-session.mjs` **56 项全过**，含端到端 mock 全链路 |
 | **M4 联网实测（v0.9.1）** | 10 轮连发 **9/9 全记得**、只建 1 房间只上传 1 次、36.3K 字符上下文完整送达、降级重建通过 |

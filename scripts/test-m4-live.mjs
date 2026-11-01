@@ -4,8 +4,11 @@ import { TabbitAuthPlugin, _internal as I } from "../index.mjs";
 import { readFileSync } from "node:fs";
 import os from "node:os";
 
-const MODEL = process.argv[2] || "Default";
-const ROUNDS = Number(process.argv[3] || 10);
+const RAW = process.argv.slice(2);
+const LOOSE = RAW.includes("--loose");
+const POS = RAW.filter((a) => !a.startsWith("--"));
+const MODEL = POS[0] || "Default";
+const ROUNDS = Number(POS[1] || 10);
 
 // 从 magpie 凭证文件读登录态（用完即丢，不落盘）
 const authFile = os.homedir() + "/.config/magpie/plugin-auth.json";
@@ -56,10 +59,13 @@ try {
   console.log("额度查询失败（不阻断）：" + String(e?.message ?? e).slice(0, 80));
 }
 
-console.log(`\n=== M4 实测  模型=${MODEL}  轮数=${ROUNDS} ===\n`);
+console.log(`\n=== M4 实测  模型=${MODEL}  轮数=${ROUNDS}  提示词=${LOOSE ? "宽松（不限回复格式）" : "严格"} ===\n`);
 
 const CODE = "紫色海豚-7391";
-const q1 = `请记住这个代号：${CODE}。只需要回复「记住了」三个字，不要说别的。`;
+// --loose：不给回复加任何格式限制（有的模型会把「只回三个字」当可疑请求直接拒答）
+const q1 = LOOSE
+  ? `请记住这个代号：${CODE}。`
+  : `请记住这个代号：${CODE}。只需要回复「记住了」三个字，不要说别的。`;
 
 const history = [];
 const rows = [];
@@ -73,7 +79,7 @@ console.log(`[1] ${t1.ms}ms  回复=${JSON.stringify(t1.text.slice(0, 60))}`);
 
 // ── 第 2~N 轮：每轮都问代号（后续轮应复用房间、只发增量）──
 for (let i = 2; i <= ROUNDS; i++) {
-  const ask = "刚才让你记的代号是什么？只回答代号本身。";
+  const ask = LOOSE ? "刚才让你记的代号是什么？" : "刚才让你记的代号是什么？只回答代号本身。";
   history.push({ role: "user", content: ask });
   const t = await chat(history, `第${i}轮`);
   history.push({ role: "assistant", content: t.text });
