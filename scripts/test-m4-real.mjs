@@ -20,7 +20,29 @@ const plugin = await TabbitAuthPlugin();
 const loader = await plugin.auth.loader(async () => ({ type: "oauth", access: cookie }));
 
 const WORKDIR = "/Volumes/Tree/AI-related/coding/opencode-tabbit-auth";
-const SYS = `你是一个编程助手，工作目录是 ${WORKDIR}。可以调用工具读写文件、执行命令。`;
+
+// 系统提示词不自己编：直接取 DSH 实际注入的那两份规则文件（全局 + 项目），
+// 它们真实存在于磁盘上，内容和真实请求里的 system 一致。
+const readIf = (p) => {
+  try {
+    return readFileSync(p, "utf8");
+  } catch {
+    return "";
+  }
+};
+const globalRules = readIf(os.homedir() + "/.dsh/AGENTS.md");
+const projectRules = readIf(WORKDIR + "/AGENTS.md");
+const SYS = [
+  "# 全局规则（~/.dsh/AGENTS.md）",
+  globalRules.trim(),
+  "",
+  "# 项目规则（AGENTS.md）",
+  projectRules.trim(),
+].join("\n");
+
+console.log(
+  `系统提示词取自真实文件：全局 ${Buffer.byteLength(globalRules)} 字节 + 项目 ${Buffer.byteLength(projectRules)} 字节 = ${Buffer.byteLength(SYS)} 字节`,
+);
 
 const TOOLS = [
   {
