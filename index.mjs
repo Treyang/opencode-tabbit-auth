@@ -578,6 +578,17 @@ function buildIncrementalPrompt(messages, sentCount, tools) {
   // 模型把它当成转述/可疑内容。重发 assistant 虽然会在服务端历史里留一点冗余，
   // 但它让增量读起来像一段连贯对话，稳得多。
   for (const m of convo) lines.push(renderLine(m));
+  // ⚠️ 最后一轮是工具结果时，必须明确说一句「接着干」。
+  // 否则模型只看到一段「工具结果：…」的陈述，会回「已收到」然后结束（联网实测，2026-11-02）。
+  if (convo[convo.length - 1]?.role === "tool") {
+    // 工具循环的增量里只有「助手调工具 + 工具结果」，没有原始问题 ——
+    // 模型不知道任务是啥，会回「没有新的具体问题」。把最近一条用户消息补回来。
+    const lastUser = [...list].reverse().find((m) => m.role === "user");
+    if (lastUser) lines.unshift(`【当前任务】${lastUser.content}`);
+    lines.push(
+      "【请继续】根据上面的工具结果继续完成用户的任务；如果还需要调用工具，直接按格式输出 JSON。",
+    );
+  }
   if (!lines.length) return null;
 
   const toolPrompt = buildToolPrompt(tools);
@@ -882,6 +893,7 @@ const OPENAI_NPM = "@ai-sdk/openai-compatible";
 const PLUGIN_BASE = `${BASE}/__tabbit_plugin__`;
 
 export async function TabbitAuthPlugin() {
+  console.error("[tabbit] plugin loaded: build=2026-11-02T00:42 v0.9.4-tool-loop");
   return {
     auth: {
       provider: ID,
@@ -1008,7 +1020,9 @@ export async function TabbitAuthPlugin() {
 
               const file = await ensureContextFile();
               return {
-                prompt: `@${file.originalName} 附件里是到目前为止的完整对话记录（可能包含系统要求、历史对话、以及最后一段需要你回答的消息）。请把它们当作真实上下文，直接回答记录末尾那条消息里的问题。`,
+                // ⚠️ 必须点名【可用工具】：首轮走附件模式时工具定义在附件里，正文只说「回答问题」的话，
+                // 模型会直接回「无法读取该附件中的文件」而不去调工具（联网实测，2026-11-02）。
+                prompt: `@${file.originalName} 附件里是到目前为止的完整对话记录（可能包含系统要求、历史对话、最后一段需要你回答的消息，以及【可用工具】小节）。请把它们当作真实上下文，回答记录末尾那条消息里的问题。\n如果这个问题需要查看文件、执行命令或检索代码，请按附件里【可用工具】小节给出的格式回复 JSON 调用工具，不要说无法读取。`,
                 roomId: null,
                 parentMessageId: null,
                 references: [buildReference(file)],
