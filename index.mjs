@@ -857,7 +857,11 @@ async function runWithRetry({ client, model, prepare, signal, onDelta, maxAttemp
     const text = r.text ?? "";
     const nativeTools = r.nativeTools ?? [];
     const empty = text.trim() === "";
-    const failed = Boolean(r.error) || empty || nativeTools.length > 0;
+    // ⚠️ nativeTools 不再单独判失败：真 agent 场景下模型经常「同时」调我们的工具和
+    // Tabbit 内建工具（实测日志出现 `走了 Tabbit 内建工具（read_file, browser_task_tool）`），
+    // 整轮判失败会把已经拿到的有效内容一起扔掉，表现就是重试 3 次全挂、调用方拿不到东西。
+    // 只在正文也为空时才重试；正文非空说明模型已经给出了答案。
+    const failed = Boolean(r.error) || empty;
 
     last = { ...r, text, nativeTools, attempts: attempt };
 
@@ -1022,7 +1026,13 @@ export async function TabbitAuthPlugin() {
               return {
                 // ⚠️ 必须点名【可用工具】：首轮走附件模式时工具定义在附件里，正文只说「回答问题」的话，
                 // 模型会直接回「无法读取该附件中的文件」而不去调工具（联网实测，2026-11-02）。
-                prompt: `@${file.originalName} 附件里是到目前为止的完整对话记录（可能包含系统要求、历史对话、最后一段需要你回答的消息，以及【可用工具】小节）。请把它们当作真实上下文，回答记录末尾那条消息里的问题。\n如果这个问题需要查看文件、执行命令或检索代码，请按附件里【可用工具】小节给出的格式回复 JSON 调用工具，不要说无法读取。`,
+                // 真 agent 的上下文动辄 90KB，工具定义埋在附件里会被淹没 ——
+                // 模型看不到「该怎么回」，就去调 Tabbit 自己的 browser_task_tool 了。
+                // 所以把调用格式（很短的几十字）直接写进正文，工具列表仍留在附件。
+                prompt: [
+                  `@${file.originalName} 附件里是到目前为止的完整对话记录（可能包含系统要求、历史对话、最后一段需要你回答的消息，以及【可用工具】小节）。请把它们当作真实上下文，回答记录末尾那条消息里的问题。`,
+                  `【工具调用格式】需要查看文件、执行命令或检索代码时，直接输出一行 JSON：{"tool_calls":[{"name":"工具名","arguments":{"参数名":"参数值"}}]}。可用工具的定义见附件【可用工具】小节。`,
+                ].join("\n"),
                 roomId: null,
                 parentMessageId: null,
                 references: [buildReference(file)],
