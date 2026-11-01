@@ -195,6 +195,8 @@ const e2e = [];
 let roomSeq = 0;
 let runSeq = 0;
 const seenRuns = [];
+let failNextJoin = false; // 置 true 后，下一次 join 返回错误事件，用来逼出「重试降级重建」
+const uploadedMds = []; // 每次 PUT 到云盘的附件正文
 
 function sseStream(events) {
   const enc = new TextEncoder();
@@ -221,10 +223,25 @@ const e2eFetch = async (url, init = {}) => {
   if (u.includes("presigned-upload-url")) {
     return Response.json({ url: "https://cos.example/put/x", file_id: "e".repeat(32), status: "ok" });
   }
-  if (u.startsWith("https://cos.example")) return new Response("", { status: 200 });
+  if (u.startsWith("https://cos.example")) {
+    // PUT 的 body 是 Uint8Array，直接 String() 会变成「227,128,144,...」的字节列表
+    const b = init.body;
+    uploadedMds.push(typeof b === "string" ? b : new TextDecoder().decode(b ?? new Uint8Array()));
+    return new Response("", { status: 200 });
+  }
   if (u.includes("complete-upload")) return Response.json({ status: "ok" });
   if (u.endsWith("/panel/session")) return Response.json({ chat_session_id: `room-${++roomSeq}` });
   if (u.includes("/join")) {
+    if (failNextJoin) {
+      failNextJoin = false;
+      return new Response(
+        sseStream([
+          ["message_history", { payload: { messages: [] } }],
+          ["run_failed", { payload: { message: "mock 故意失败" } }],
+        ]),
+        { status: 200 },
+      );
+    }
     return new Response(
       sseStream([
         ["message_history", { payload: { messages: [] } }],
@@ -285,7 +302,26 @@ try {
 
   const cachedEntry = [...I.sessionStore.map.values()][0];
   ok("端到端：sentCount 记到 4 条", cachedEntry?.sentCount === 4, String(cachedEntry?.sentCount));
-  ok("端到端：缓存里存了 file", Boolean(cachedEntry?.file?.fileId));
+
+  // ── 第三轮：复用房间的第一次尝试被故意打挂 → 应降级重建，并**重新上传**完整上下文 ──
+  // 回归保护：曾经这里是坑 —— 重试时继承了跨请求的旧附件，导致新消息整段漏掉。
+  failNextJoin = true;
+  const turn3 = [
+    ...turn2,
+    { role: "assistant", content: "好的" },
+    { role: "user", content: "再说一遍代号" },
+  ];
+  await call(turn3);
+
+  const uploads3 = e2e.filter((c) => c.url.includes("presigned-upload-url")).length;
+  const creates3 = e2e.filter((c) => c.url.endsWith("/panel/session")).length;
+  ok("端到端：失败重试后重新上传了附件", uploads3 === 2, `uploads=${uploads3}`);
+  ok("端到端：重试时新建了房间", creates3 === 2, `creates=${creates3}`);
+  ok(
+    "端到端：重传的附件含最新一轮的问题",
+    uploadedMds.at(-1)?.includes("再说一遍代号") === true,
+    JSON.stringify(uploadedMds.at(-1)?.slice(0, 120)),
+  );
 } catch (e) {
   e2eErr = e;
 } finally {

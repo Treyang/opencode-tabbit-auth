@@ -955,8 +955,11 @@ export async function TabbitAuthPlugin() {
               cached = sessionStore.get(fp);
             }
 
-            // 本次请求内缓存的上传结果：重试换房间时复用同一个 file_id，不重复占云盘
-            let uploadedFile = cached?.file ?? null;
+            // 本次请求内上传的附件缓存（只在**同一次请求**的重试之间复用，避免重复占云盘）。
+            // ⚠️ 绝不从 cached.file 继承：跨请求的旧文件是当初上传的那份快照、不含本轮新消息，
+            // 一旦本轮重试降级成「新房间 + 完整上下文」就会把新消息整段漏掉。
+            // 实测症状：模型回「附件里只有一条要求记住代号的消息，没有包含需要回答的问题」。
+            let uploadedFile = null;
 
             const ensureContextFile = async () => {
               if (uploadedFile) return uploadedFile;
@@ -986,6 +989,8 @@ export async function TabbitAuthPlugin() {
                   console.error(
                     `[tabbit] 复用房间 ${cached.roomId}，本次增量 ${messages.length - cached.sentCount} 条`,
                   );
+                  // 本轮走增量 = 压根没碰附件（uploadedFile 保持 null）。
+                  // 若之后被判失败、重试降级重建，ensureContextFile() 会现传一份完整上下文。
                   return {
                     prompt: inc,
                     roomId: cached.roomId,
@@ -1023,7 +1028,6 @@ export async function TabbitAuthPlugin() {
                 // 待实测：上轮回复的 message_id 还没从 SSE 里确认取法，
                 // 先留 null —— 实测证实前端也传 null，靠 room 自己串（DESIGN.md §3 矛盾一）
                 lastMessageId: null,
-                file: uploadedFile,
               });
             };
 
