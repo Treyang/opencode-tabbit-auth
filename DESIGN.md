@@ -1,7 +1,9 @@
 # opencode-tabbit-auth · 设计方案
 
 > 把 **Tabbit 浏览器的 AI 对话能力**，包装成 magpie / OpenCode 里一个标准 provider，模型名形如 `tabbit/<模型id>`。
-> 版本：v0.8　｜　状态：**M1 已实现并装进 magpie 跑通**（`index.mjs` 900+ 行，对话 ✅、工具调用 ✅）
+> 版本：v0.9.1　｜　状态：**M1~M4 全部落地并已联网验证**（`index.mjs` 1300 行，10 轮连发 9/9 全记得）
+> v0.9.1 更新：**M4 联网实测通过**，并修掉两个只有联网才暴露的 bug —— ① 降级重建时复用了旧上下文文件（新消息全丢）② 首轮引导语硬编码小节名、没 system 消息时模型回「无法处理」（详见 §8.1）
+> v0.9 更新：**M4 落地** —— 会话池（指纹→roomId）、首轮附件上传、后续轮增量发送全部实现，新增 `scripts/test-session.mjs` 56 项离线单测（含端到端 mock 链路）全过。
 > v0.8 更新：**会话模型重写 —— 固定 room + 增量发送（会话映射层），加上「附件上传绕过 21.5K 上下文上限」**。这是秋老师指出的结构性问题（§3 矛盾五）的解，也是把 v0.7 里「方案 B 按指纹复用房间」从纸面落成实测（§3 矛盾一）。原先「每轮新建 room + 全量重发」的写法**会导致上下文被截断且额度平方级消耗**，本版替换。
 > v0.7 更新：**工具调用翻案了 —— 能做，走 Plan B（提示词注入 + 输出解析），已在 `Default` 模型上实测出标准 tool_calls**。原先 v0.6 判的「只能聊天、当不了 agent」**是错的**，本版整段推翻重写（见 §3 矛盾四、§11）
 > v0.6 更新：**建房定案 + 全链路实测打通**。建房不是 Server Action，就是普通 `POST /panel/session`（空 body、零签名头、返回 `{"chat_session_id":"<uuid>"}`）
@@ -20,9 +22,10 @@
 | 能不能当 agent 用 | ✅ **有测出来的方案**：Plan B（提示词注入 + 输出解析），`Default` 模型 3/3 次按格式输出 tool_calls（§3 矛盾四、§11） |
 | 哪些模型能用 Plan B | ⚠️ **目前只有 `Default` 验证通过**。`DeepSeek-V4.1-Flash` 会严词拒绝伪造工具 JSON（原文见 §11.2）。需要逐模型实测才能扩表 |
 | 模型清单 | ✅ **已实测拿到 33 个模型的完整清单**，插件运行时动态拉取，无需硬编码 |
-| 要写多少代码 | **已写完 900+ 行单文件**（`index.mjs`），离线单测 11 项全过，已装进 magpie 跑通 |
+| 要写多少代码 | **已写完 1300 行单文件**（`index.mjs`），离线单测 56 项全过（含端到端 mock 链路），已装进 magpie 跑通 |
 | 有状态会话这个坑 | ✅ **已实测确认**（不是推测）：固定一个 room 连发三轮，模型正确记住了第一轮埋的代号（详见 §3 矛盾一） |
 | 上下文长度这个坑 | ✅ **已实测出解法**：Tabbit 单条消息硬上限约 **21,500 字符**，但**文件内容不占这个额度**——把完整上下文打包成 md 上传，实测 1.5MB 文件模型能完整读完（§3 矛盾五） |
+| M4（固定 room + 附件）写完了吗 | ✅ **已落地并联网验证**：10 轮连发 9/9 全记得，只建 1 个房间、只上传 1 次；36.3K 字符上下文完整送达（§8.1） |
 | 建房这一步 | ✅ **已实测定案**：`POST /panel/session`，空 body、零签名头、返回 `{"chat_session_id":"<uuid>"}` |
 | 最大的技术风险 | ⚠️ **Plan B 的稳定性靠模型配合度**，不是协议保证。换模型/升级 Tabbit 都可能失配，必须有降级路径（§11.6） |
 | 第二大风险 | ⚠️ 「私有接口随版本变」—— Tabbit 一升级，端点、字段都可能变 |
@@ -524,31 +527,41 @@ index.mjs
 
 职责：管理 room 生命周期，并把「无状态消息串」折叠成「固定 room + 增量发送」。这是本方案独有的部分，mirasim 没有对应物。
 
-**已实现的接口**（v0.8，`index.mjs` 内 `TabbitClient` 类）：
+**已实现的接口**（v0.9，`index.mjs` 内 `TabbitClient` 类，全部带代码）：
 
 ```
-createRoom()                        → roomId     // POST /panel/session（空 body）
-join(roomId, signal)                → stream     // POST /api/v3/chat/rooms/{id}/join
-sendRun(roomId, content, model, parentMessageId, references) → runId
-uploadDocument(content, filename)   → fileId     // 四步：presigned → PUT → complete
-models()                            → Model[]
-quota()                             → {available, memberLevel, cycleEnd}
+createRoom()                                    → roomId    // POST /panel/session（空 body）
+join(roomId, signal)                            → stream    // POST /api/v3/chat/rooms/{id}/join
+sendRun(roomId, content, model, parentMessageId, references) → {run_id}
+uploadDocument(content, originalName)           → {fileId, originalName, uploadedName, size}
+                                                             // 四步：presigned → PUT → complete
+models()                                        → Model[]
+quota()                                         → {available, member_level, current_cycle_end}
 ```
 
-**会话池（`sessions` Map，插件进程内存）**：
-- key = `sha256(systemPrompt + 第一条 user 消息)` 的前 16 位
-- value = `{roomId, lastMessageId, lastUsedAt}`
+配套的 `buildReference(file)` 把上传结果拼成 `/runs` 要的 `references[]` 结构（结构错了模型读不到文件）。
+
+**会话池（`SessionStore`，插件进程内存）**：
+- key = `sha256(系统提示词 + 第一条 user 消息)` 的**前 32 位 hex**
+- value = `{roomId, sentCount, lastMessageId, file, lastUsedAt}`
+  - `sentCount` 已发进这个房间的 messages 条数，增量记账用
+  - `file` 首轮上传的上下文文件，重试/降级时复用同一个 `file_id`，不重复占云盘
+  - `lastMessageId` 目前恒为 `null`（取法未验证，见 §9 #13），靠 room 自己串
 - 上限 20 个房间，LRU 淘汰，TTL 30 分钟
 - 插件进程重启就丢——可接受（重开房间成本约 1 秒），不落盘
+- 常量 `SESSION_REUSE = true` 是降级开关，关掉就完全退回 v0.7 的「每轮新房间 + 拼成一条消息」
 
-**一轮请求的两种分支**：
+**一轮请求的三种分支**：
 
 | 分支 | 触发条件 | 做什么 |
 |---|---|---|
-| **首轮（新会话）** | 指纹未命中 | ① 把完整 messages 转成 markdown ② `uploadDocument()` 上传 ③ `createRoom()` ④ `join()` ⑤ `sendRun(content="@@文件名 请阅读…", references=[文件])` ⑥ 记下 roomId + 回复的 message_id |
-| **后续轮（增量）** | 指纹命中 | ① `join()` 复用同一 room ② `sendRun(content=最后一条 user 消息, parentMessageId=上轮 message_id)` ③ 更新 lastMessageId |
+| **首轮（新会话）** | 指纹未命中 | ① 完整 messages 转 markdown（`limit = Infinity`，**不截断**）② `uploadDocument()` 上传 ③ `createRoom()` ④ `join()` ⑤ `sendRun(content="@文件名 请阅读附件…", references=[文件])` ⑥ 记 roomId + `sentCount = messages.length` |
+| **后续轮（增量）** | 指纹命中，且 `messages.length >= sentCount` | ① `join()` 复用同一 room ② `sendRun(content=新消息，parentMessageId=null)` ③ 更新 `sentCount`。**不再上传、不再建房** |
+| **降级重建** | 指纹命中但增量对不上（历史被压缩/条数变少），或首轮后的重试 | 删掉缓存 → 走首轮那套（新房间 + 完整上下文文件）。文件若本次请求内已传过则复用 `file_id` |
 
 > **为什么首轮要上传文件、后续轮不用**：首轮 DSH 就带着完整上下文（系统提示词 + 工具定义 + 历史），必须一次性灌进去；后续每轮只有新消息，room 里已经有历史了，纯增量即可。这也正好对应用户的额度直觉——**增量比全量重发省得多**。
+
+> **为什么首轮上传用 `Infinity` 不截断**：文件内容不占 21.5K 额度（§3 矛盾五），这时候截断纯属自伤。`messagesToPrompt(messages, tools, limit)` 的第三个参数就是为这个开的。
 
 **建房这一步已经定案，而且是最好的形态** —— 就是普通 REST，一次空 body POST：
 
@@ -758,14 +771,42 @@ sequenceDiagram
 | **M1 打通链路** ✅ **已完成** | cookie 登录 + 模型清单 + 纯文本一问一答 + 流式 | `index.mjs` 900+ 行，已装进 magpie | ✅ `curl` 出字、33 个模型可见 |
 | **M2 流式 + 会话** ✅ **已完成** | SSE 翻译 + 工具调用（Plan B）+ 额度 | 日常可用 | ✅ `tabbit/Default` 对话、`tabbit/Gemini-4-Argon` 工具调用都通过 |
 | **M3 工具调用（Plan B）** ✅ **已完成** | 工具定义 → 提示词注入、输出 JSON 识别、`tool_calls` chunk 合成、多轮循环、按模型开关能力 | **真能当 agent 用** | ✅ `verify-loop.mjs` 闭环通过；80% 成功率 + 3 次重试 → 99.2% |
-| **M4 固定 room + 附件上下文** ⬜ **待实现（v0.8 新增）** | SessionMapper（指纹→roomId）、首轮打包上传、后续轮增量发送 | **长对话不再失忆、额度线性** | 同一 room 连发 10 轮，模型仍记得第 1 轮的内容；额度消耗约为全量重发的 1/3 |
+| **M4 固定 room + 附件上下文** ✅ **已实现并联网验证通过（v0.9）** | SessionMapper（指纹→roomId）、首轮打包上传、后续轮增量发送 | **10 轮连发 9/9 全记得，只建 1 个房间、只上传 1 次** | ✅ **实测通过（2026-11-01，`Default`）** |
 
-**M0~M3 已完成，剩 M4 待实现。**
+**M0~M4 全部落地并验证。**
 
-**下一步（M4）的三个执行建议**：
-1. **先改 `runOnce` 的取参方式** —— 现在它一次吃一整条 `prompt` 字符串；M4 要改成「首轮吃完整 payload（上传文件 + references）」和「后续轮只吃增量」，这两条路径必须在同一处分流，否则以后每次改都容易漏。
-2. **会话池放在插件进程内存里** —— magpie 的插件宿主是常驻 bun 进程，用 `Map` 就够；别写磁盘（凭证已经在 `plugin-auth.json` 里，会话映射丢了重建即可）。
-3. **先跑通再优化** —— M4 的第一版只要做到「连发 10 轮记得第 1 轮」就算过，LRU/指纹盐/TTL 这些可以先按最简实现，等实测发现不够再加。
+**M4 落地情况（对照 v0.8 给的三条执行建议）**：
+
+1. ✅ **`runOnce` 取参方式已改** —— 新增 `roomId` / `parentMessageId` / `references` 三个入参，传 `roomId` 就复用、不传就新建。分流逻辑再往上提一层，收进 `runWithRetry` 的 `prepare(attempt)` 回调：每次尝试前决定「发增量还是发完整上下文」，重试时自动降级为重建。
+2. ✅ **会话池放进程内存** —— `SessionStore`（`Map` + TTL + LRU），单例 `sessionStore`，不落盘。
+3. ✅ **先跑通再优化** —— 第一版就是最简实现（TTL 30 分钟、上限 20 个房间），没加指纹盐、没做持久化。
+
+### §8.1 M4 联网实测结果（2026-11-01）
+
+测试脚本：`scripts/test-m4-live.mjs`（走插件自己的 `loader.fetch` 完整链路）+ `scripts/test-m4-context.mjs`。
+
+| 验证项 | 结果 |
+|---|---|
+| **10 轮连发，后续 9 轮是否记得第 1 轮埋的代号** | ✅ **9/9 全部正确**（`紫色海豚-7391`） |
+| **10 轮里建了几个房间 / 上传几次** | ✅ **1 个房间、1 次上传**（会话池生效，没有每轮重建） |
+| 耗时 | 首轮 7.7s（含上传），后续轮平均 **5.3s** |
+| **36.3K 字符上下文能否完整送达** | ✅ 上传成 111,707 字节文件，模型准确答出**埋在第一轮**的编号（`青柠-4826`） |
+| **增量对不上 → 降级重建** | ✅ 触发日志正确，重建后模型仍答对暗号 |
+
+**实测抓出两个真 bug，已修**：
+
+1. 🔴 **降级重建时复用了旧上下文文件** —— 旧文件只含「已发送」的那部分，新消息全丢。表现为重建后模型答不出新内容。修复：重建分支里把 `uploadedFile = null` 强制重传（`file_id` 复用只对「同一次请求内的重试」有意义，跨请求复用是错的）。**这个 bug 只有联网才暴露，离线 mock 测不出来。**
+2. 🟡 **首轮引导语硬编码了「系统要求」「当前消息」两个小节名** —— 当 messages 里没有 system 消息时，模型找不到那一节，直接回「无法处理这个请求」。修复：改成通用表述「附件里是到目前为止的完整对话记录…直接回答记录末尾那条消息里的问题」。
+
+**仍未验证**：`Gemini-4-Argon` 走附件路径后能否读到文件（本次只按秋老师要求测 `Default`）。
+
+**其余实现假设的实测结论**：
+
+| 假设 | 实测结论 | 风险 |
+|---|---|---|
+| `parent_message_id` 传 `null` 够不够 | ✅ **够用**：10 轮全靠房间自动串，回忆全对 | 已消除 |
+| 复用 room 时历史重放会不会污染本轮 delta | ✅ 未观察到污染；`message_history` 清空逻辑是保护 | 已降低 |
+| 上传的 md 模型能否读懂 | ✅ **`Default` 完全能读懂**（36.3K 字符实测） | 中 → 低 |
 
 ---
 
@@ -784,9 +825,11 @@ sequenceDiagram
 | ~~7~~ | ~~`metadatas.html_content` 是否必填~~ | ✅ 已实测：建议带上，格式见 §3 矛盾五 |
 | ~~8~~ | ~~OAuth 端点是否要求先有 cookie~~ | ✅ 已绕过：直接粘贴浏览器 cookie 登录 |
 | ~~9~~ | ~~额度与「默认浏览器」绑定~~ | ✅ 未遇到，`Default` 模型免费不限量 |
-| **10** | **M4 实现细节**：同一 room 连续多轮时，`message_history` 会不会无限膨胀导致服务端拒绝？ | ⬜ 待实现 M4 时验证：连发 10~20 轮看是否报错 |
-| **11** | **M4 实现细节**：指纹碰撞（不同会话但系统提示词+首条消息相同）会不会串味？ | ⬜ 加时间戳/随机盐到指纹里，或把 messages 长度也算进去 |
-| **12** | **M4 实现细节**：room 空闲多久会被服务端回收？ | ⬜ 设 TTL 30 分钟，超时主动重建 |
+| **10** | **`message_history` 会不会随轮次数无限膨胀、最终被服务端拒？** | ✅ **已实测**：同一房间连发 10 轮，无报错、无截断（§8.1）。更长轮次待观察 |
+| **11** | **指纹碰撞**（两段不同对话但系统提示词 + 首条消息相同）会不会串味？ | 🟡 **已用 `messages.length` 校验兜底**：增量时若发现当前 messages 条数 < 已发送条数，判为「历史被压缩/对不上」，直接删缓存重建。未做真实的双会话碰撞测试 |
+| **12** | **room 空闲多久会被服务端回收？** | 🟡 **已设 TTL 30 分钟**（`SESSION_TTL_MS`）超时主动重建；真实回收时长仍未测（需挂机半小时以上） |
+| **13** | **上轮回复的 `message_id` 怎么从 SSE 里取？** | ✅ **已证明不需要取**：10 轮全部传 `parent_message_id: null`，靠 room 自动串，回忆 9/9 全对。可长期保留 `null` |
+| **14** | **`Gemini-4-Argon` 读不到上传的文件**（风险表 #9） | ⬜ **仍未测**：本次只按要求测了 `Default`。需单独一轮验证，如果仍读不到，「工具 + 长上下文」不能兼得 |
 
 ---
 
@@ -1088,6 +1131,10 @@ async function* translateStream(tabbitSseStream, { hasTools }) {
 ---
 
 *本文档基于：magpie 插件契约实测（`docs/spec-magpie-plugin.md`）+ Tabbit 协议逆向（`docs/recon-tabbit.md`）+ M0/M0.9 实测（§2.4，含一次受授权的写请求抓包）。所有标「待实测/待确认」的地方都没有编造，真实未知项已全部列在 §9。*
+
+*v0.9.1 变更摘要：**M4 联网实测通过（2026-11-01，`Default`）**。① 核心验证：同一房间连发 10 轮，后续 9 轮全部准确答出第 1 轮埋的代号，且全程只建 1 个房间、只上传 1 次文件 —— 会话复用的设计目标达成（§8.1）；② 长上下文献测：36.3K 字符打包成 111,707 字节文件，模型准确答出**埋在第一轮**的编号，证明「首轮不截断」这条是对的；③ **修掉两个只有联网才暴露的 bug**：**(a)** 降级重建时错误复用了旧上下文文件（旧文件只含已发送部分，新消息全丢，表现为重建后答不出新内容）—— 修复为重建分支强制 `uploadedFile = null` 重传，并明确「`file_id` 复用只对同一次请求内的重试有效」；**(b)** 首轮引导语硬编码「系统要求」「当前消息」两个小节名，当 messages 里没有 system 消息时模型找不到对应小节、直接回「无法处理这个请求」—— 改成通用表述；④ `parent_message_id` 传 `null` 的降级方案**已被实测证明够用**（10 轮回忆全对），§9 #13 关闭；⑤ 新增 `scripts/test-m4-live.mjs`、`scripts/test-m4-context.mjs` 两个联网脚本；⑥ §0、§8、§8.1、§9 全部同步。*
+
+*v0.9 变更摘要：① **M4 落地 —— v0.8 里只写在纸上的「固定 room + 增量发送 + 附件上下文」，全部写进代码**，`index.mjs` 从 920 行扩到 1301 行；此前代码实际停在 v0.7（每次请求 `createRoom()` + `MAX_PROMPT_CHARS = 20_000` 硬截断），三份文档与代码状态互相矛盾，本版把代码补齐对齐；② **新增会话池 `SessionStore`**：key 是 `sha256(系统提示词 + 首条 user)` 前 32 位 hex，value 存 `{roomId, sentCount, lastMessageId, file, lastUsedAt}`，上限 20 房间 / TTL 30 分钟 / LRU 淘汰，放进程内存不落盘；③ **新增附件上传链路 `uploadDocument()` + `buildReference()`**：`presigned-upload-url → PUT → complete-upload` 三步，`references[]` 必须带完整的 `metadata.file_details` 结构（只给裸 `file_id` 模型会无视文件）；④ **三种分支分流**（首轮上传全量 / 后续轮只发增量 / 增量对不上降级重建），分流收进 `runWithRetry` 的 `prepare(attempt)` 回调，失败自动降级；⑤ **`runOnce` 加 `roomId`/`parentMessageId`/`references` 三参**，并新增 SSE `message_history` 分支时清空已收内容，防历史回声污染；⑥ **首轮上传用 `limit = Infinity` 不截断**（文件不占 21.5K 额度，截断纯属自伤）；⑦ **新增 `scripts/test-session.mjs` 56 项离线单测**（指纹 / 增量组装 / SessionStore / 上传三请求 / 端到端 mock 全链路），全过；⑧ **未知项的保守降级**：`parent_message_id` 因 SSE 取法未实测一律传 `null`（§9 #13），`Gemini-4-Argon` 读不到上传文件的问题仍未解（§9 #14）；⑨ §0 / §5.2 / §8 / §9 全部同步。**M4 只差联网实测。***
 
 *v0.8 变更摘要：① **会话模型整个重写 —— 从「每轮新建房间」改成「固定房间 + 增量发送」**。触发原因是秋老师点破的一个结构性问题：这样反代，DSH 每轮都会把完整上下文当一条用户消息发过来，既撞 21.5K 上限又重复烧额度（10 轮累计读约 35 万字，是正常对话的 3.5 倍）。实测确认 `parent_message_id` 能串历史、固定 room 连发三轮能记住第一轮内容（T2/T3 都答对，且比新建房间更快：4.4s vs 7.6s），方案落地为「按指纹复用 room + 首轮全量、后续轮只发增量」（§3 矛盾一、§5.2、§6.1）；② **新增「矛盾五：上下文长度」，给出绕开 21.5K 的完整方案** —— 实测单条消息硬上限 21,500 字符（22,000 就被拒，且 429 响应体是误导性的欢迎语不是额度问题），但**文件内容不占这个额度**：走 `presigned-upload-url → PUT → complete-upload` 上传 md，再用 `references[]` 引用，实测 100KB / 500KB / 1.5MB 的文件模型全部完整读到首尾标记；还实测了「把 6 轮对话历史打包成文件上传后，模型能准确答出只有读历史才知道的细节」（§3 矛盾五）；③ **修正 v0.7 的一个错判**：`parent_message_id` 不是「恒为 null 所以没用」，显式传上一轮 `message_id` 能正确串历史（前端传 null 只是因为它靠 room 自动串）；④ **模型能力差异补上一条硬事实**：读文件能力只有 `Default` 有，`Gemini-4-Argon` 读不到文件内容 —— 这意味着「工具调用」和「长上下文」目前不能同时要，已写进风险表 #9；⑤ §0 结论表/结论段、§3、§5.2、§5.3、§6.1、§7 风险表（新增 #8~#10）、§8 里程碑（M0~M3 标完成、新增 M4）、§9 待确认清单（全部清零 + 新增 #10~#12）全部同步；⑥ **新增 §11.9 破甲提示词的六档实测** —— 秋老师点破「是不是还需要破甲提示词防止模型执行 Tabbit 内置指令」，实测证明这是工具调用成败的命门：不破甲模型直接被 `browser_task_tool` 劫持（回复为空），六档措辞试下来成功率从 25% 到 100%；两个反直觉结论（**few-shot 示例比「禁止」有效得多**、**说「某工具不存在」是负优化**）；**Gemini-4-Argon 在强破甲措辞下 0/3 拒答**，思维链证实它把「伪装系统环境说明」判定为 prompt injection，改成纯业务措辞（L6）后 **Argon 5/5、Default 3/3 全过**，端到端验证两个模型 `finish_reason` 都是 `tool_calls`。*
 

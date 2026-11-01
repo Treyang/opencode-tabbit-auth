@@ -62,6 +62,16 @@ const RUN_TIMEOUT_MS = 10 * 60_000;
  */
 const MAX_PROMPT_CHARS = 20_000;
 
+// ── 会话池（M4）：固定 room + 增量发送，见 DESIGN.md §3 矛盾一 / §5.2 ──
+/** 会话池上限，超了淘汰最久未用的（20 个够日常，房间建太多也没意义）。 */
+const MAX_SESSIONS = 20;
+/** 会话空闲多久丢弃。服务端 room 可能被回收，主动重建比撞上过期更稳。 */
+const SESSION_TTL_MS = 30 * 60_000;
+/** 会话池的进程内开关，出问题可以一键退回「每轮新建房间」的老路（§3 方案 A）。 */
+const SESSION_REUSE = true;
+/** Tabbit 云盘里的上下文文件名；references 里 original_name 用它。 */
+const CONTEXT_FILE_NAME = "tabbit-context.md";
+
 const uuid = () => crypto.randomUUID();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -69,6 +79,12 @@ function hex64() {
   const a = new Uint8Array(32);
   crypto.getRandomValues(a);
   return Array.from(a, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** 十六进制 SHA-256，会话指纹和上传都用它。 */
+async function sha256hex(s) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 class TabbitError extends Error {
@@ -187,6 +203,83 @@ class TabbitClient {
     const res = await fetch(`${BASE}/api/v3/chat/quota`, { headers: this.headers() });
     return res.json().catch(() => ({}));
   }
+
+  /**
+   * 把一段文本传成 Tabbit 云盘里的文件，返回 file_id。
+   * 四步走（实测，见 DESIGN.md §3 矛盾五）：申请地址 → PUT 字节 → 确认上传。
+   *
+   * **为什么非要上传**：Tabbit 单条消息硬顶 21,500 字符（超了回 429 + code 492，
+   * 响应体还是误导性的欢迎语），但**文件内容完全不占这个额度** —— 实测 1.5MB 的 md
+   * 模型能完整读到首尾标记。所以长上下文只能走文件，不能拼成消息。
+   *
+   * @returns {Promise<{fileId: string, originalName: string, uploadedName: string, size: number}>}
+   */
+  async uploadDocument(content, originalName = CONTEXT_FILE_NAME) {
+    const bytes = new TextEncoder().encode(content);
+    // 实测上传名形如 "context.md.txt"：服务端按 txt 收，original_name 仍记 md。
+    const uploadedName = `${originalName}.txt`;
+
+    const r1 = await fetch(`${BASE}/proxy/v0/cos/presigned-upload-url`, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify({
+        file_category: "document",
+        original_filename: uploadedName,
+        content_type: "text/plain",
+        file_size: bytes.byteLength,
+      }),
+    });
+    const j1 = await r1.json().catch(() => ({}));
+    if (!j1?.url || !j1?.file_id) {
+      throw new TabbitError("申请上传地址失败", r1.status, j1);
+    }
+
+    const r2 = await fetch(j1.url, {
+      method: "PUT",
+      headers: { "content-type": "text/plain" },
+      body: bytes,
+    });
+    if (!r2.ok) throw new TabbitError(`上传文件内容失败（HTTP ${r2.status}）`, r2.status, null);
+
+    const r3 = await fetch(`${BASE}/api/v0/cos/complete-upload`, {
+      method: "POST",
+      headers: this.headers(),
+      body: JSON.stringify({ file_id: j1.file_id }),
+    });
+    if (!r3.ok) {
+      const t = await r3.text().catch(() => "");
+      throw new TabbitError("确认上传失败", r3.status, t.slice(0, 300));
+    }
+
+    return { fileId: j1.file_id, originalName, uploadedName, size: bytes.byteLength };
+  }
+}
+
+/**
+ * 把上传结果拼成 /runs 的 references 条目。
+ * ⚠️ 结构错了模型读不到文件（踩过：只传裸 file_id，模型完全无视）。
+ * 完整格式见 DESIGN.md §3 矛盾五。
+ */
+function buildReference(file) {
+  return {
+    type: "document",
+    title: file.originalName,
+    content: "",
+    metadata: {
+      file_id: file.fileId,
+      file_details: [
+        {
+          file_id: file.fileId,
+          original_name: file.originalName,
+          original_size_bytes: file.size,
+          uploaded_name: file.uploadedName,
+          uploaded_size_bytes: file.size,
+          truncated: false,
+          content_mode: "raw_text",
+        },
+      ],
+    },
+  };
 }
 
 // ───────────────────────────── SSE 解析 ─────────────────────────────
@@ -363,38 +456,68 @@ function contentOf(m) {
   return "";
 }
 
-/** OpenAI messages → Tabbit 的一段纯文本（Tabbit 没有 system/tool 角色）。 */
-function messagesToPrompt(messages, tools) {
+/** 按角色把 OpenAI messages 拆成「系统要求」和「对话（含工具结果）」。 */
+function splitMessages(messages) {
   const sys = [];
   const convo = [];
   for (const m of messages ?? []) {
     const role = m?.role ?? "user";
-    const text = contentOf(m);
-    if (role === "system" || role === "developer") sys.push(text);
-    else if (role === "tool") convo.push({ role: "tool", content: text });
-    else convo.push({ role: role === "assistant" ? "assistant" : "user", content: text });
+    if (role === "system" || role === "developer") {
+      sys.push(contentOf(m));
+    } else {
+      convo.push({
+        role: role === "assistant" ? "assistant" : role === "tool" ? "tool" : "user",
+        content: contentOf(m),
+        raw: m,
+      });
+    }
   }
+  return { sys, convo };
+}
+
+/** 三种角色在提示词里的人称，首轮打包和后续增量必须用同一套。 */
+function roleLabel(role) {
+  return role === "assistant" ? "助手" : role === "tool" ? "工具结果" : "用户";
+}
+
+/** 渲染一行消息；assistant 只有 tool_calls 没有正文时，用占位文字说明它调了什么。 */
+function renderLine(m) {
+  if (m.role === "assistant" && !m.content && Array.isArray(m.raw?.tool_calls)) {
+    const names = m.raw.tool_calls
+      .map((c) => c?.function?.name ?? c?.name)
+      .filter(Boolean);
+    if (names.length) return `助手：（调用工具 ${names.join("、")}）`;
+  }
+  return `${roleLabel(m.role)}：${m.content}`;
+}
+
+/**
+ * OpenAI messages → Tabbit 的一段纯文本（Tabbit 没有 system/tool 角色）。
+ *
+ * @param {number} limit 字符上限。默认 MAX_PROMPT_CHARS（要塞进单条消息）；
+ *   **首轮上传要传 `Infinity`** —— 文件不占 21.5K 额度，截断反而丢上下文。
+ */
+function messagesToPrompt(messages, tools, limit = MAX_PROMPT_CHARS) {
+  const { sys, convo } = splitMessages(messages);
 
   // 最后一条要当"当前发言"发出去，前面的是历史。
   const last = convo.pop();
   const sysText = sys.length ? `【系统要求】\n${sys.join("\n\n")}` : "";
   const lastText = last ? `【当前消息】\n${last.content}` : "";
   const toolPrompt = buildToolPrompt(tools);
-  const histLines = convo.map(
-    (m) => `${m.role === "assistant" ? "助手" : m.role === "tool" ? "工具结果" : "用户"}：${m.content}`,
-  );
+  const histLines = convo.map(renderLine);
 
   // Tabbit 实测单次正文上限约 21.5K 字符（见 DESIGN.md §2.5），留 1.5K 余量。
   // 超限时优先砍历史（保留最近的），系统要求、当前消息、工具定义一律保留。
   const fixedParts = [sysText, lastText, toolPrompt].filter(Boolean);
   const fixedLen = fixedParts.join("\n\n").length;
-  const budget = MAX_PROMPT_CHARS - fixedLen - 40;
+  const budget = limit - fixedLen - 40;
 
   let histText = "";
   if (histLines.length) {
     if (budget <= 0) {
       // 连固定部分都塞不下：退到只留当前消息 + 工具定义
-      return [lastText, toolPrompt].filter(Boolean).join("\n\n").slice(-MAX_PROMPT_CHARS);
+      return [lastText, toolPrompt].filter(Boolean).join("\n\n").slice(-limit);
     }
     const kept = [];
     let used = 0;
@@ -411,28 +534,163 @@ function messagesToPrompt(messages, tools) {
   const parts = [sysText, histText, lastText, toolPrompt].filter(Boolean);
   const out = parts.join("\n\n");
   // 兜底：单条消息本身就超长时（没有历史可砍），直接硬切尾部。
-  return out.length <= MAX_PROMPT_CHARS ? out : out.slice(-MAX_PROMPT_CHARS);
+  return out.length <= limit ? out : out.slice(-limit);
 }
+
+// ───────────────────────────── M4：会话池 + 增量 ─────────────────────────────
+
+/**
+ * 会话指纹：系统提示词 + 第一条 user 消息。
+ *
+ * 为什么不把全部 messages 也算进去：那样每加一轮指纹就变，永远命中不了。
+ * 取「这段对话是谁、在干什么」这两个最稳定的特征，同一段对话连发 20 轮指纹都不变。
+ *
+ * 已知风险（DESIGN.md §9 #11）：两个不同会话若系统提示词和首条消息完全一样，
+ * 会算成同一个指纹。实际靠 messages.length 校验兜底（见 pickBranch），
+ * 发现对不上就降级重建，不会串味。
+ */
+async function fingerprintOf(messages) {
+  const { sys, convo } = splitMessages(messages);
+  const firstUser = convo.find((m) => m.role === "user")?.content ?? "";
+  const material = `${sys.join("\n\u0000")}\n\u0000${firstUser}`;
+  return (await sha256hex(material)).slice(0, 32);
+}
+
+/**
+ * 后续轮要发的内容：只取第 sentCount 条之后的新消息。
+ *
+ * @returns {string|null} null 表示「增量这条路不可靠」，调用方应降级为首轮重建
+ */
+function buildIncrementalPrompt(messages, sentCount, tools) {
+  const list = messages ?? [];
+  // 历史变短 = 上游压缩了对话，已发送记账全废，只能重建
+  if (list.length < sentCount) return null;
+  const fresh = list.slice(sentCount);
+  if (!fresh.length) return null;
+
+  const { sys, convo } = splitMessages(fresh);
+  const lines = [];
+  // 中途冒出来的 system 极罕见（比如换了提示词），当补充说明带上
+  if (sys.length) lines.push(`【补充说明】\n${sys.join("\n\n")}`);
+  for (const m of convo) lines.push(renderLine(m));
+  if (!lines.length) return null;
+
+  const toolPrompt = buildToolPrompt(tools);
+  const body = lines.join("\n\n");
+  const out = toolPrompt ? `${toolPrompt}\n\n${body}` : body;
+  // 增量自己超 21.5K 时没有历史可砍，交给调用方降级（重新打包成文件）
+  return out.length > MAX_PROMPT_CHARS ? null : out;
+}
+
+/**
+ * 会话池：DSH conversation 指纹 → Tabbit roomId。
+ *
+ * 存进程内存不落盘（DESIGN.md §8 建议 2）：magpie 的插件宿主是常驻 bun 进程，
+ * 会话映射丢了重建成本约 1 秒，没必要跟凭证一起持久化。
+ *
+ * 每条记录：
+ *   roomId         Tabbit 房间
+ *   sentCount      已经发进这个房间的 messages 条数（增量记账）
+ *   lastMessageId  上一轮回复的 message_id，串 parent_id 用；拿不到就是 null
+ *   file           首轮上传的上下文文件 {fileId, originalName, uploadedName, size}
+ *   lastUsedAt     最后使用时间，TTL 和 LRU 都靠它
+ */
+class SessionStore {
+  constructor({ max = MAX_SESSIONS, ttl = SESSION_TTL_MS } = {}) {
+    this.max = max;
+    this.ttl = ttl;
+    this.map = new Map();
+  }
+
+  get(key) {
+    const s = this.map.get(key);
+    if (!s) return null;
+    if (Date.now() - s.lastUsedAt > this.ttl) {
+      this.map.delete(key);
+      return null;
+    }
+    s.lastUsedAt = Date.now();
+    return s;
+  }
+
+  set(key, value) {
+    this.map.set(key, { ...value, lastUsedAt: Date.now() });
+    this.prune();
+  }
+
+  delete(key) {
+    this.map.delete(key);
+  }
+
+  clear() {
+    this.map.clear();
+  }
+
+  get size() {
+    return this.map.size;
+  }
+
+  prune() {
+    const now = Date.now();
+    for (const [k, v] of this.map) {
+      if (now - v.lastUsedAt > this.ttl) this.map.delete(k);
+    }
+    while (this.map.size > this.max) {
+      let oldestKey = null;
+      let oldest = Infinity;
+      for (const [k, v] of this.map) {
+        if (v.lastUsedAt < oldest) {
+          oldest = v.lastUsedAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey === null) break;
+      this.map.delete(oldestKey);
+    }
+  }
+}
+
+/** 插件进程级单例；单测可以自己 new 一个干净的。 */
+const sessionStore = new SessionStore();
 
 // ───────────────────────────── 一次完整对话 ─────────────────────────────
 
 /**
- * 走完「建房 → join → 发问 → 收流」，把 Tabbit 事件翻译成纯文本增量。
+ * 走完「建房/复用房间 → join → 发问 → 收流」，把 Tabbit 事件翻译成纯文本增量。
+ *
+ * M4 起支持 two 形态：
+ *   - 不传 roomId：新开一个房间（首轮 / 重试降级都走这条）
+ *   - 传 roomId：复用已有房间（后续轮），历史由服务端维护，我们只发增量
  *
  * @param {object} opts
  * @param {TabbitClient} opts.client
  * @param {string} opts.model Tabbit 的 display_name
  * @param {string} opts.prompt 已拼好的纯文本提问
+ * @param {string} [opts.roomId] 复用这个房间；不传就新建
+ * @param {string|null} [opts.parentMessageId] 串上一轮回复；拿不到就 null（room 自己也会串）
+ * @param {object[]} [opts.references] 附件，首轮放上下文文件
  * @param {(delta: string) => void} [opts.onDelta] 收到增量时回调
  * @param {AbortSignal} [opts.signal]
- * @returns {Promise<{ text: string, error?: string }>}
+ * @returns {Promise<{text: string, error?: string, roomId?: string, runId?: string|null, reused?: boolean}>}
  */
-async function runOnce({ client, model, prompt, onDelta, signal }) {
-  let roomId;
-  try {
-    roomId = await client.createRoom();
-  } catch (e) {
-    return { text: "", error: String(e?.message ?? e) };
+async function runOnce({
+  client,
+  model,
+  prompt,
+  roomId: reuseRoomId = null,
+  parentMessageId = null,
+  references = [],
+  onDelta,
+  signal,
+}) {
+  let roomId = reuseRoomId;
+  const reused = Boolean(roomId);
+  if (!roomId) {
+    try {
+      roomId = await client.createRoom();
+    } catch (e) {
+      return { text: "", error: String(e?.message ?? e) };
+    }
   }
 
   const joinAc = new AbortController();
@@ -470,6 +728,13 @@ async function runOnce({ client, model, prompt, onDelta, signal }) {
           console.error("[tabbit] onDelta 抛错:", e?.message ?? e);
         }
       }
+    } else if (name === "message_history") {
+      // 复用房间时 join 会重放整段历史。历史走这个批量事件，不走 delta，正常不冲突；
+      // 万一服务端顺序反了（先推本轮 delta 再补历史），清掉已收的，宁缺毋滥。
+      if (full) {
+        console.error("[tabbit] 历史重放晚于本轮增量，丢弃已收内容防止污染");
+        full = "";
+      }
     } else if (name === "message_tool_calls") {
       const list = p.tool_calls ?? p.chunk_payload?.tool_calls ?? [];
       for (const c of Array.isArray(list) ? list : []) {
@@ -490,12 +755,12 @@ async function runOnce({ client, model, prompt, onDelta, signal }) {
   // 发问
   let runId = null;
   try {
-    const r = await client.sendRun(roomId, prompt, model, null);
+    const r = await client.sendRun(roomId, prompt, model, parentMessageId, references);
     runId = r.run_id;
   } catch (e) {
     sse.stop();
     joinAc.abort();
-    return { text: full, error: String(e?.message ?? e), roomId };
+    return { text: full, error: String(e?.message ?? e), roomId, reused };
   }
 
   const timer = setTimeout(settle, RUN_TIMEOUT_MS);
@@ -512,7 +777,7 @@ async function runOnce({ client, model, prompt, onDelta, signal }) {
   sse.stop();
   joinAc.abort();
 
-  return { text: full, nativeTools, roomId, runId };
+  return { text: full, nativeTools, roomId, runId, reused };
 }
 
 /**
@@ -524,9 +789,14 @@ async function runOnce({ client, model, prompt, onDelta, signal }) {
  * 两种都能被识别，所以换一个新房间重发即可。只在外层「一个字都还没吐出去」时重试，
  * 避免已经流给下游的内容被重放。
  *
+ * M4 起改用 `prepare(attempt)` 决定每轮发什么：首轮可能是增量，失败后降级成完整上下文重建。
+ *
+ * @param {object} opts
+ * @param {(attempt: number) => Promise<{prompt: string, roomId?: string|null, references?: object[]}|null>} opts.prepare
+ *   每轮尝试前调用，返回本轮要发的料；返回 null 表示「没东西可发，别再试了」
  * @returns {Promise<{text: string, nativeTools: string[], roomId?: string, runId?: string|null, attempts: number, lastFailure?: string}>}
  */
-async function runWithRetry({ client, model, prompt, signal, onDelta, maxAttempts = 3 }) {
+async function runWithRetry({ client, model, prepare, signal, onDelta, maxAttempts = 3 }) {
   let last = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -534,11 +804,31 @@ async function runWithRetry({ client, model, prompt, signal, onDelta, maxAttempt
       return { text: "", nativeTools: [], attempts: attempt - 1, lastFailure: "已取消" };
     }
 
+    let job = null;
+    try {
+      job = await prepare(attempt);
+    } catch (e) {
+      const why = String(e?.message ?? e);
+      console.error(`[tabbit] 第 ${attempt}/${maxAttempts} 次准备失败：${why}`);
+      last = { text: "", nativeTools: [], attempts: attempt, lastFailure: `准备失败：${why}` };
+      if (attempt < maxAttempts) {
+        await sleep(600 * attempt);
+        continue;
+      }
+      return last;
+    }
+    if (!job) {
+      return { text: "", nativeTools: [], attempts: attempt - 1, lastFailure: "没有可发送的内容" };
+    }
+
     let emitted = 0;
     const r = await runOnce({
       client,
       model,
-      prompt,
+      prompt: job.prompt,
+      roomId: job.roomId ?? null,
+      parentMessageId: job.parentMessageId ?? null,
+      references: job.references ?? [],
       signal,
       onDelta: onDelta
         ? (d) => {
@@ -651,11 +941,92 @@ export async function TabbitAuthPlugin() {
               );
             }
 
-            const prompt = messagesToPrompt(body.messages, tools);
+            // ── M4 会话分流：指纹命中走增量，未命中走「打包成文件 + 新房间」 ──
+            const messages = body.messages ?? [];
+            let fp = null;
+            let cached = null;
+            if (SESSION_REUSE) {
+              fp = await fingerprintOf(messages);
+              cached = sessionStore.get(fp);
+            }
+
+            // 本次请求内缓存的上传结果：重试换房间时复用同一个 file_id，不重复占云盘
+            let uploadedFile = cached?.file ?? null;
+
+            const ensureContextFile = async () => {
+              if (uploadedFile) return uploadedFile;
+              // 首轮上传必须给 Infinity：文件不占 21.5K 额度，截断等于主动丢上下文
+              const md = messagesToPrompt(messages, tools, Infinity);
+              uploadedFile = await tb.uploadDocument(md, CONTEXT_FILE_NAME);
+              console.error(
+                `[tabbit] 上下文已上传 ${uploadedFile.fileId}（${uploadedFile.size} 字节）`,
+              );
+              return uploadedFile;
+            };
+
+            /**
+             * 决定第 attempt 次尝试发什么。
+             * - 第一次且指纹命中 → 复用房间只发增量
+             * - 其余（首轮 / 增量不可用 / 重试降级）→ 新房间 + 完整上下文文件
+             */
+            const prepare = async (attempt) => {
+              if (!SESSION_REUSE) {
+                // 降级开关：完全退回 v0.7 的「拼成一条消息 + 每轮新房间」
+                return { prompt: messagesToPrompt(messages, tools) };
+              }
+
+              if (attempt === 1 && cached) {
+                const inc = buildIncrementalPrompt(messages, cached.sentCount, tools);
+                if (inc) {
+                  console.error(
+                    `[tabbit] 复用房间 ${cached.roomId}，本次增量 ${messages.length - cached.sentCount} 条`,
+                  );
+                  return {
+                    prompt: inc,
+                    roomId: cached.roomId,
+                    parentMessageId: cached.lastMessageId ?? null,
+                    references: [],
+                  };
+                }
+                console.error(`[tabbit] 房间 ${cached.roomId} 增量对不上，降级重建`);
+                sessionStore.delete(fp);
+                cached = null;
+                // 旧文件只含「已发送」的那部分，重建是要把新消息也带上 —— 必须重传。
+                // （file_id 复用只对「同一次请求内的重试」有意义，跨请求复用会把新消息漏掉）
+                uploadedFile = null;
+              }
+
+              const file = await ensureContextFile();
+              return {
+                prompt: `@${file.originalName} 附件里是到目前为止的完整对话记录（可能包含系统要求、历史对话、以及最后一段需要你回答的消息）。请把它们当作真实上下文，直接回答记录末尾那条消息里的问题。`,
+                roomId: null,
+                parentMessageId: null,
+                references: [buildReference(file)],
+              };
+            };
+
+            /** 成功才写回会话池；复用失败就把这条缓存踢掉，下一轮重新建档。 */
+            const commitSession = (r) => {
+              if (!SESSION_REUSE || !fp) return;
+              if (r?.error || !(r.text ?? "").trim()) {
+                if (r?.reused) sessionStore.delete(fp);
+                return;
+              }
+              sessionStore.set(fp, {
+                roomId: r.roomId,
+                sentCount: messages.length,
+                // 待实测：上轮回复的 message_id 还没从 SSE 里确认取法，
+                // 先留 null —— 实测证实前端也传 null，靠 room 自己串（DESIGN.md §3 矛盾一）
+                lastMessageId: null,
+                file: uploadedFile,
+              });
+            };
+
             const wantStream = body.stream !== false;
 
             if (!wantStream) {
-              const r = await runWithRetry({ client: tb, model: modelName, prompt });
+              const r = await runWithRetry({ client: tb, model: modelName, prepare });
+              commitSession(r);
               if (r.error) {
                 return Response.json({ error: { message: r.error } }, { status: 502 });
               }
@@ -718,10 +1089,11 @@ export async function TabbitAuthPlugin() {
                 const r = await runWithRetry({
                   client: tb,
                   model: modelName,
-                  prompt,
+                  prepare,
                   signal: ac.signal,
                   onDelta: (d) => chunk({ content: d }),
                 });
+                commitSession(r);
                 text = r.text ?? "";
                 if (r.error) {
                   write(
@@ -904,14 +1276,26 @@ export const _internal = {
   TabbitError,
   escapeHtml,
   hex64,
+  sha256hex,
   buildToolPrompt,
   parseToolCalls,
+  splitMessages,
+  renderLine,
   messagesToPrompt,
+  buildIncrementalPrompt,
+  fingerprintOf,
+  buildReference,
+  SessionStore,
+  sessionStore,
   readSSE,
   runOnce,
   runWithRetry,
   TOOL_CAPABLE_MODELS,
   MAX_PROMPT_CHARS,
+  MAX_SESSIONS,
+  SESSION_TTL_MS,
+  SESSION_REUSE,
+  CONTEXT_FILE_NAME,
   DEFAULT_MODEL,
   ID,
   BASE,
