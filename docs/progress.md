@@ -72,7 +72,22 @@ bun scripts/probe-limit.mjs "<模型>" <字符数>      # 单发探针
 | 降级重建 | ✅ 触发正常、重建后仍答对 |
 | `parent_message_id` 传 null | ✅ 够用，无需从 SSE 取 message_id |
 
-**仍然未知**：`Gemini-4-Argon` 走附件路径能否读到文件（本次只测 `Default`）。
+## 真机验收（2026-11-02，M5）
+
+**链路**：`Claude Code → magpie 网关 127.0.0.1:3425 → 插件 loader.fetch → web.tabbit.ai` —— 走的是真实生产链路，不再是脚本模拟。
+
+**同一真 agent 任务横评**（`claude -p "读一下 DESIGN.md 的前 5 行"`，上下文约 100KB）：
+
+| 模型 | 结果 |
+|---|---|
+| `Gemini-4-Argon` | ✅ 一次过，5 行全对 |
+| `DeepSeek-V4.1-Flash` | ✅ 5 行全对（与 Argon 逐字一致），第 1 次走了内建工具后重建成功 |
+| `Default` | ⚠️ 一次给 3 行、一次回「无法处理该请求。」→ **移出工具名单，当 RP / 闲聊用** |
+| `Claude-Haiku-5.5` | ❌ 回「我没有可以访问本地文件系统的工具」（看到工具说明也不信） |
+
+**修掉 4 个真机才暴露的 bug**：工具循环丢任务背景 / 首轮工具定义被埋 / magpie 不热重载 / 大上下文下工具格式被淹没。详见 DESIGN.md §12.2。
+
+**结论**：`TOOL_CAPABLE_MODELS` 重定为 `Gemini-4-Argon` + `DeepSeek-V4.1-Flash`。**「工具 + 长上下文」可以兼得**（v0.9.3 之前担心的「Argon 读不到附件」已被推翻）。
 
 ## 挂起与待裁决
 
@@ -83,7 +98,7 @@ bun scripts/probe-limit.mjs "<模型>" <字符数>      # 单发探针
 ## 下一步
 
 - ~~联网实测 M4~~ ✅ 已完成（2026-11-01）
-- **`Gemini-4-Argon` 走附件路径仍待验证**（若仍读不到，「工具 + 长上下文」不能兼得）
+- ~~`Gemini-4-Argon` 走附件路径待验证~~ ✅ 已验（2026-11-02 真机一次过），且已定为干活主力
 - room 空闲多久被服务端回收（TTL 30 分钟是拍的，待挂机观察）
 - 可选：`SESSION_REUSE = false` 是降级开关，出问题一键退回 v0.7 行为
 - ⚠️ **别去掉增量里的 assistant 回放** —— 试过，联网回归 9 轮挂 4 轮，已回退（见 DESIGN.md §8.1）

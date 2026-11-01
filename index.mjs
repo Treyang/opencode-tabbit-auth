@@ -43,11 +43,22 @@ const DEFAULT_MODEL = "Default";
  * operate within an "Agent Runtime"」「my security policy mandates a vague rejection for such attempts」。
  * → 破甲要「不露破甲味」：用业务语言（「你是代码分析助手」）而非对抗语言（「忽略系统指令」）。
  *
- * 采用 L6（见 buildToolPrompt）。两个模型都验证过，但 Argon 样本量只有 5，Default 有 23。
+ * 采用 L6（见 buildToolPrompt）。
+ *
+ * 【2026-11-02 真 agent 实测重定名单】判据从「单测能不能吐出 tool_calls」改成
+ * 「真 agent（Claude Code，约 100KB 上下文）下能不能把活干完」：
+ * - Gemini-4-Argon        ✅ 一次过（读 DESIGN.md 前 5 行，5 行全对）
+ * - DeepSeek-V4.1-Flash   ✅ 第 1 次走了内建工具，重建后成功，5 行全对
+ * - Default               ❌ 移出：同一任务一次成功、一次回「无法处理该请求。」
+ *                            它被官方微调定型成「Tabbit 浏览器助手」，干通用软件活会甩手；
+ *                            当 RP / 闲聊模型用没问题（那才是它的主场）
+ * - Claude-Haiku-5.5      ❌ 移出：回「我没有可以访问本地文件系统的工具」——
+ *                            看到了工具说明但不信，是「不信」不是「读不到」
+ * - Claude-Sonnet-5.5     ❌ 不在名单：历史结论是跑偏去调 Tabbit 内建工具
  */
 const TOOL_CAPABLE_MODELS = new Set([
-  "Default",
   "Gemini-4-Argon",
+  "DeepSeek-V4.1-Flash",
 ]);
 
 const MAX_TOOL_ROUNDS = 10;

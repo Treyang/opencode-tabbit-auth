@@ -27,7 +27,12 @@
 1. **`index.mjs` 必须留在根目录**：magpie 通过 `package.json` 的 `main`/`exports` 找入口，挪进子目录会让插件直接失联。
 2. **Tabbit 单条消息上限约 21,500 字符**（实测：21,500 过、22,000 被拒，三模型一致）。`MAX_PROMPT_CHARS = 20000` 是实测留余量的值，**改之前必须用 `scripts/test-context.mjs` 重测**。
 3. **`limit.context` 声明 32,000**：这是给 magpie 看的本地预算，Tabbit 侧真实上限是 21.5K 字符。
-4. **哪些模型能调工具**：`TOOL_CAPABLE_MODELS = new Set(["Claude-Sonnet-5.5", "Gemini-4-Argon"])`。实测 **Gemini-4-Argon 更稳**（Claude-Sonnet-5.5 会跑偏去调 Tabbit 内建工具）。
+4. **哪些模型能调工具**：`TOOL_CAPABLE_MODELS = new Set(["Gemini-4-Argon", "DeepSeek-V4.1-Flash"])`。
+   判据是**真 agent 场景能否把活干完**（2026-11-02 实测，Claude Code ~100KB 上下文）：
+   - `Gemini-4-Argon` 一次过、`DeepSeek-V4.1-Flash` 重试后过 —— 这两个是主力
+   - `Default` **移出**：同一任务一次成功一次回「无法处理该请求。」（它被定型成 Tabbit 浏览器助手，干通用活会甩手；**当 RP / 闲聊用没问题**）
+   - `Claude-Haiku-5.5` **移出**：回「我没有可以访问本地文件系统的工具」—— 看到工具说明也不信
+   - `Claude-Sonnet-5.5` 保持在外：会跑偏去调 Tabbit 内建工具
 5. **重试保护**：`runWithRetry` 最多 3 次，只在「一个字都没吐」时重试（已流式输出无法重放）。失败判据三选一：报错 / 空文本 / 走了 Tabbit 内建工具。
 
 ## 编码行为准则
