@@ -66,7 +66,7 @@ curl http://127.0.0.1:3425/v1/chat/completions \
 
 ## 开发
 
-完整方案见 `DESIGN.md`（1350+ 行），硬约束见 `AGENTS.md`。
+完整方案见 `DESIGN.md`（1400+ 行），硬约束见 `AGENTS.md`。
 
 离线单测（不联网、不消耗额度）：
 

@@ -1,12 +1,12 @@
 # 进度交接单
 
-> 最后更新：v0.9.5（增量超限改走附件，多步工具循环全程单房间）。开工先读：`AGENTS.md` → `DESIGN.md` → 本文件。
+> 最后更新：v0.9.6（会话 TTL 放宽到 12 小时，实测服务端 room 闲置 9 小时仍可用）。开工先读：`AGENTS.md` → `DESIGN.md` → 本文件。
 
 ## 三行速览
 
-- 当前状态：**M1~M5 全部落地，真 agent 端到端验收通过，多步工具循环全程单房间**
+- 当前状态：**M1~M5 全部落地，真 agent 端到端验收通过，多步工具循环全程单房间，会话池 TTL 放宽到 12 小时**
 - 能做：对话 ✅、工具调用 ✅（Argon / DeepSeek 破甲后稳定）、长上下文 ✅（附件上传绕过 21.5K）、**干活场景不重建房间** ✅
-- 已实测：同一房间连发 10 轮 9/9 全记得；多步工具循环 56K 增量走附件、仍是 1 个房间
+- 已实测：同一房间连发 10 轮 9/9 全记得；多步工具循环 56K 增量走附件、仍是 1 个房间；服务端 room 闲置 9 小时仍可用
 
 ## 已完成
 
@@ -15,7 +15,7 @@
 | 协议侦察 | 建房 `POST /panel/session`、join SSE、runs 发消息，全链路跑通（含 CDP 抓包复核） |
 | 插件 v0.1~v0.7 | adapters / auth / config / provider / loader 齐全，`index.mjs` 单文件 |
 | 端到端 | `tabbit/Default` 对话 ✅ |
-| 工具调用（Plan B） | 6 模型实测，`TOOL_CAPABLE_MODELS = {Claude-Sonnet-5.5, Gemini-4-Argon}` |
+| 工具调用（Plan B） | 6 模型实测；v0.9.4 按真 agent 判据重定为 `TOOL_CAPABLE_MODELS = {Gemini-4-Argon, DeepSeek-V4.1-Flash}` |
 | 破甲提示词 | 六档措辞实测，L6（纯业务措辞 + few-shot）→ `Default` 3/3、`Argon` 5/5 ✅ |
 | 上下文上限 | 单条硬顶 **21,500 字符**，三模型一致；文件内容**不占**这个额度 |
 | 附件读取（M4 链路） | `Default` ✅ / `DeepSeek-V4.1-Flash` ✅ / `Gemini-4-Argon` ✅（宽松提示词下；旧「读不到」结论已被推翻，实为拒答） |
@@ -26,6 +26,7 @@
 | **试过但被打回的优化（v0.9.2）** | 去掉 assistant 回放 → 9 轮里 4 轮拒答，已回退。代码里加了 ⚠️ 注释防再犯 |
 | **真机验收（v0.9.4）** | `Claude Code → magpie 网关 → 插件 → Tabbit` 全链路跑通；`TOOL_CAPABLE_MODELS` 重定为 Argon + DeepSeek |
 | **增量走附件（v0.9.5）** | 超 21.5K 不再重建房间，打包成 `delta-N.md` 走附件通道；实测多步循环 **1 个房间 / 0 次重建** |
+| **会话 TTL（v0.9.6）** | 服务端 room 闲置 **9 小时**仍可用、上下文完整；`SESSION_TTL_MS` 30 分钟 → **12 小时**；确认 `DELETE /proxy/v0/chat/sessions/{id}` 可用（清理 222 条） |
 
 ## 关键数字（改代码前必看）
 
@@ -36,7 +37,7 @@
 | **首轮上传是否截断** | **不截断（传 `Infinity`）** | 文件不占 21.5K 额度，截断纯属自伤 |
 | 会话池上限 / TTL | 20 个房间 / **12 小时** | `MAX_SESSIONS` / `SESSION_TTL_MS`（实测服务端空闲 9 小时仍可用，故从 30 分钟放宽） |
 | 会话指纹 | `sha256(系统提示词 + 首条 user)` 前 32 位 hex | `fingerprintOf()` |
-| 工具调用成功率 | 破甲后 ~100%（`Default` 20/20，`Argon` 5/5） | `DESIGN.md §11.9` |
+| 工具调用成功率 | 破甲后 ~100%（`Default` 20/20、`Argon` 5/5）；这是「听话度」测试，能不能干活以真机验收为准 | `DESIGN.md §11.9` |
 | **增量超限处理** | **打包成 `delta-N.md` 走附件，房间不换** | `prepare()` 分流（v0.9.5） |
 | 重试上限 | 3 次 | `runWithRetry` |
 | `parent_message_id` | **恒传 `null`**（实测证明够用，10 轮回忆全对） | `DESIGN.md §8.1` |
@@ -123,7 +124,7 @@ bun scripts/probe-limit.mjs "<模型>" <字符数>      # 单发探针
 ## 挂起与待裁决
 
 1. ~~要不要跑 M4 联网实测~~ ✅ 已跑完并通过。
-2. **要不要推远端**？秋老师说过本地 commit 即可，等以后定。
+2. ~~要不要推远端~~ ✅ **已推送** —— 私有仓库 `Treyang/opencode-tabbit-auth`，本地 `main` 与 `origin/main` 一致（最后推送 2026-11-02 21:52）。
 3. ~~测试产生的空会话删不掉~~ ✅ **可以删** —— `DELETE /proxy/v0/chat/sessions/{id}`，2026-11-02 实测（返回 `Session deleted successfully`），当天已清理 222 条。
 
 ## 下一步

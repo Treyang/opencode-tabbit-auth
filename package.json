@@ -1,6 +1,6 @@
 {
   "name": "opencode-tabbit-auth",
-  "version": "0.1.0",
+  "version": "0.9.6",
   "description": "把 Tabbit 浏览器的模型反代给 magpie / OpenCode 用",
   "type": "module",
   "main": "./index.mjs",
