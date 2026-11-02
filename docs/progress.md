@@ -34,7 +34,7 @@
 | 单条消息上限 | 21,500 字符 | `scripts/test-context.mjs` 实测 |
 | 插件截断阈值 | `MAX_PROMPT_CHARS = 20000` | `index.mjs` |
 | **首轮上传是否截断** | **不截断（传 `Infinity`）** | 文件不占 21.5K 额度，截断纯属自伤 |
-| 会话池上限 / TTL | 20 个房间 / 30 分钟 | `MAX_SESSIONS` / `SESSION_TTL_MS` |
+| 会话池上限 / TTL | 20 个房间 / **12 小时** | `MAX_SESSIONS` / `SESSION_TTL_MS`（实测服务端空闲 9 小时仍可用，故从 30 分钟放宽） |
 | 会话指纹 | `sha256(系统提示词 + 首条 user)` 前 32 位 hex | `fingerprintOf()` |
 | 工具调用成功率 | 破甲后 ~100%（`Default` 20/20，`Argon` 5/5） | `DESIGN.md §11.9` |
 | **增量超限处理** | **打包成 `delta-N.md` 走附件，房间不换** | `prepare()` 分流（v0.9.5） |
@@ -124,7 +124,7 @@ bun scripts/probe-limit.mjs "<模型>" <字符数>      # 单发探针
 
 1. ~~要不要跑 M4 联网实测~~ ✅ 已跑完并通过。
 2. **要不要推远端**？秋老师说过本地 commit 即可，等以后定。
-3. **测试产生的空会话删不掉**（Tabbit 无公开删除接口），但不进 UI 列表，无影响。
+3. ~~测试产生的空会话删不掉~~ ✅ **可以删** —— `DELETE /proxy/v0/chat/sessions/{id}`，2026-11-02 实测（返回 `Session deleted successfully`），当天已清理 222 条。
 
 ## 下一步
 
@@ -133,7 +133,7 @@ bun scripts/probe-limit.mjs "<模型>" <字符数>      # 单发探针
 - ~~增量超限每次都重建房间~~ ✅ 已修（v0.9.5，改走附件），多步循环实测 1 个房间
 - **附件累积**：每轮新增一个 `delta-N.md`，服务端有没有数量/大小上限、会不会拖慢 —— 未测
 - **长时间挂机 / 并发** —— 未测
-- room 空闲多久被服务端回收（TTL 30 分钟是拍的，待挂机观察）
+- ~~room 空闲多久被服务端回收~~ ✅ 实测闲置 **9 小时**仍可用、上下文完整；本地 `SESSION_TTL_MS` 已放宽到 **12 小时**
 - 可选：`SESSION_REUSE = false` 是降级开关，出问题一键退回 v0.7 行为
 - ⚠️ **别去掉增量里的 assistant 回放** —— 试过，联网回归 9 轮挂 4 轮，已回退（见 DESIGN.md §8.1）
 - ⚠️ **别把 `buildIncrementalPrompt` 超限改回返回 `null`** —— 那会让干活场景每轮重建房间（见 DESIGN.md §13）

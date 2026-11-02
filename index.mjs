@@ -76,8 +76,15 @@ const MAX_PROMPT_CHARS = 20_000;
 // ── 会话池（M4）：固定 room + 增量发送，见 DESIGN.md §3 矛盾一 / §5.2 ──
 /** 会话池上限，超了淘汰最久未用的（20 个够日常，房间建太多也没意义）。 */
 const MAX_SESSIONS = 20;
-/** 会话空闲多久丢弃。服务端 room 可能被回收，主动重建比撞上过期更稳。 */
-const SESSION_TTL_MS = 30 * 60_000;
+/**
+ * 会话空闲多久丢弃。
+ * 实测（2026-11-02）：闲置 9 小时的服务端 room 仍然可用、上下文完整，
+ * 所以没必要 30 分钟就丢 —— 丢早了只会白白重建房间 + 重传附件。
+ * 取 12 小时：覆盖一个完整工作日，跨天开机也不会白重建。
+ * 本地只存 roomId 等几个短字段（20 条上限 ≈ 6~8 KB），放宽 TTL 不占内存。
+ * 即便真撞上服务端回收，也有「降级重建」兜底。
+ */
+const SESSION_TTL_MS = 12 * 60 * 60_000;
 /** 会话池的进程内开关，出问题可以一键退回「每轮新建房间」的老路（§3 方案 A）。 */
 const SESSION_REUSE = true;
 /** Tabbit 云盘里的上下文文件名；references 里 original_name 用它。 */
@@ -910,7 +917,7 @@ const OPENAI_NPM = "@ai-sdk/openai-compatible";
 const PLUGIN_BASE = `${BASE}/__tabbit_plugin__`;
 
 export async function TabbitAuthPlugin() {
-  console.error("[tabbit] plugin loaded: build=2026-11-02T00:42 v0.9.4-tool-loop");
+  console.error("[tabbit] plugin loaded: build=2026-11-02T11:45 v0.9.6-ttl");
   return {
     auth: {
       provider: ID,

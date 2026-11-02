@@ -20,7 +20,7 @@ flowchart TB
         Auth["auth：登录态<br/>从 plugin-auth.json 读 cookie"]
         Cfg["config：注册 provider<br/>npm = @ai-sdk/openai-compatible"]
         Fetch["loader.fetch：拦截请求<br/>OpenAI 协议 → Tabbit 协议"]
-        Sess["SessionStore 会话池<br/>指纹(前 32 位 hex) → roomId<br/>20 房间 / TTL 30 分钟 / LRU"]
+        Sess["SessionStore 会话池<br/>指纹(前 32 位 hex) → roomId<br/>20 房间 / TTL 12 小时 / LRU"]
         Prep["prepare(attempt) 分流<br/>首轮全量 / 后续轮增量 / 超限走附件 / 降级重建"]
         Up["uploadDocument + buildReference<br/>附件绕过 21.5K 上限"]
         Retry["runWithRetry：最多 3 次"]
@@ -113,4 +113,4 @@ sequenceDiagram
 
 1. **附件只增不减** —— 每轮超限都新增一个 `delta-N.md`，服务端有没有数量/大小上限、会不会拖慢，未测。
 2. **长时挂机 / 并发未测** —— 目前只跑过多轮串行。
-3. **room TTL 是本地假设** —— `SESSION_TTL_MS = 30 分钟`，Tabbit 侧真实回收策略未实测。
+3. **room 服务端回收策略只测到下限** —— 实测闲置 **9 小时**仍可用、上下文完整；本地 `SESSION_TTL_MS = 12 小时`。更长的回收上限（几天？）仍未测。
